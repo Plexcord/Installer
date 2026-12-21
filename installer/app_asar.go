@@ -1,4 +1,4 @@
-package main
+package installer
 
 import (
 	"encoding/binary"
@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-var PackageJson = `{
+var packageJson = `{
 	"name": "discord",
 	"main": "index.js"
 }`
@@ -19,17 +19,21 @@ type asarEntry struct {
 	Offset string `json:"offset"`
 }
 
+func loaderScript(patcherPath string) string {
+	encoded, _ := json.Marshal(patcherPath)
+	return "require(" + string(encoded) + ")"
+}
+
 // Ported from https://github.com/GeopJr/asar-cr/blob/cd7695b7c913bf921d9fb6600eaeb1400e3ba225/src/asar-cr/pack.cr#L61
 
-func WriteAppAsar(outFile string, plexcordAsarPath string) error {
+func writeAppAsar(outFile string, patcherPath string) error {
 	header := make(map[string]map[string]asarEntry)
 	files := make(map[string]asarEntry)
 	header["files"] = files
 
 	fileContents := ""
 
-	patcherPathB, _ := json.Marshal(plexcordAsarPath)
-	indexJsContents := "require(" + string(patcherPathB) + ")"
+	indexJsContents := loaderScript(patcherPath)
 	indexJsBytes := len([]byte(indexJsContents))
 	fileContents += indexJsContents
 	files["index.js"] = asarEntry{
@@ -37,9 +41,9 @@ func WriteAppAsar(outFile string, plexcordAsarPath string) error {
 		Offset: "0",
 	}
 
-	fileContents += PackageJson
+	fileContents += packageJson
 	files["package.json"] = asarEntry{
-		Size:   int32(len([]byte(PackageJson))),
+		Size:   int32(len([]byte(packageJson))),
 		Offset: strconv.Itoa(indexJsBytes),
 	}
 

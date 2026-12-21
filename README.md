@@ -10,32 +10,13 @@ See https://plexcord.club/download
 
 ## Building from source
 
-### Prerequisites 
+### Prerequisites
 
-You need to install the [Go programming language](https://go.dev/doc/install) and GCC, the GNU Compiler Collection (MinGW on Windows)
-
-<details>
-<summary>Additionally, if you're using Linux, you have to install some additional dependencies:</summary>
-
-#### Base dependencies
-```sh
-apt install -y pkg-config libsdl2-dev libglx-dev libgl1-mesa-dev
-dnf install pkg-config libGL-devel libXxf86vm-devel
-```
-
-#### X11 dependencies
-```sh
-apt install -y xorg-dev
-dnf install libXcursor-devel libXi-devel libXinerama-devel libXrandr-devel
-```
-
-#### Wayland dependencies
-```sh
-apt install -y libwayland-dev libxkbcommon-dev wayland-protocols extra-cmake-modules
-dnf install wayland-devel libxkbcommon-devel wayland-protocols-devel extra-cmake-modules
-```
-
-</details>
+- [Go](https://go.dev/doc/install) >= 1.27.3
+- The GUI uses cgo, so it needs a C compiler (the CLI does not):
+  - Windows: [MSYS2](https://www.msys2.org/) with `mingw-w64-x86_64-gcc`
+  - macOS: Xcode Command Line Tools (`xcode-select --install`)
+  - Linux: `gcc` plus OpenGL/X11 headers, e.g. `libgl1-mesa-dev xorg-dev` (debian)
 
 ### Building
 
@@ -45,22 +26,12 @@ dnf install wayland-devel libxkbcommon-devel wayland-protocols-devel extra-cmake
 go mod tidy
 ```
 
+Build with `make` if you can. It injects git version info and sets useful build flags. Raw `go build` works too if you just want a working binary without installing make.
+
 #### Build the GUI
 
-##### Windows / Mac / Linux X11
-```sh
-go build
-```
-
-##### Linux Wayland
-```sh
-go build --tags wayland
-```
+`make` or `CGO_ENABLED=1 go build`
 
 #### Build the CLI
-```
-go build --tags cli
-```
 
-You might want to pass some flags to this command to get a better build.
-See [the GitHub workflow](https://github.com/Plexcord/Installer/blob/main/.github/workflows/release.yml) for what flags I pass or if you want more precise instructions
+`make CLI=1` or `go build -tags cli`

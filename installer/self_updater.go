@@ -5,18 +5,17 @@
  * Copyright (c) 2025 MutanPlex
  */
 
-package main
+package installer
 
 import (
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
-	"path"
+	path "path/filepath"
+	"plexcordinstaller/buildinfo"
+	"plexcordinstaller/log"
 	"runtime"
 	"time"
-	"plexcordinstaller/buildinfo"
 )
 
 var IsSelfOutdated = false
@@ -25,22 +24,22 @@ var SelfUpdateCheckDoneChan = make(chan bool, 1)
 func init() {
 	//goland:noinspection GoBoolExpressions
 	if buildinfo.InstallerTag == buildinfo.VersionUnknown {
-		Log.Debug("Disabling self updater as this is not a release build")
+		log.Updates.Debug("Disabling self updater as this is not a release build")
 		return
 	}
 
-	go DeleteOldExecutable()
+	go deleteOldExecutable()
 
 	go func() {
-		Log.Debug("Checking for Installer Updates...")
+		log.Updates.Debug("Checking for installer updates...")
 
-		res, err := GetGithubRelease(InstallerReleaseUrl, InstallerReleaseUrlFallback)
+		res, err := getGithubRelease(installerReleaseUrl, installerReleaseUrlFallback)
 		if err != nil {
-			Log.Warn("Failed to check for self updates:", err)
+			log.Updates.Warn("Failed to check for self updates:", err)
 			SelfUpdateCheckDoneChan <- false
 		} else {
 			IsSelfOutdated = res.TagName != buildinfo.InstallerTag
-			Log.Debug("Is self outdated?", IsSelfOutdated)
+			log.Updates.Debug("Installer update available:", IsSelfOutdated)
 			SelfUpdateCheckDoneChan <- true
 		}
 	}()
@@ -50,12 +49,13 @@ func GetInstallerDownloadLink() string {
 	const BaseUrl = "https://github.com/Plexcord/Installer/releases/latest/download/"
 	switch runtime.GOOS {
 	case "windows":
-		filename := Ternary(buildinfo.UiType == buildinfo.UiTypeCli, "PlexcordInstallerCli.exe", "PlexcordInstaller.exe")
+		filename := ternary(buildinfo.UiType == buildinfo.UiTypeCli, "PlexcordInstallerCli.exe", "PlexcordInstaller.exe")
 		return BaseUrl + filename
 	case "darwin":
-		return BaseUrl + "PlexcordInstaller.MacOS.zip"
+		return BaseUrl + "PlexcordInstaller.dmg"
 	case "linux":
-		return BaseUrl + "PlexcordInstallerCli-linux"
+		filename := ternary(buildinfo.UiType == buildinfo.UiTypeCli, "PlexcordInstallerCli-linux", "PlexcordInstaller-linux")
+		return BaseUrl + filename
 	default:
 		return ""
 	}
@@ -66,7 +66,7 @@ func CanUpdateSelf() bool {
 	return IsSelfOutdated && runtime.GOOS != "darwin"
 }
 
-func UpdateSelf() error {
+func UpdateSelf(download *Download) error {
 	if !CanUpdateSelf() {
 		return errors.New("Cannot update self. Either no update available or macos")
 	}
@@ -76,7 +76,7 @@ func UpdateSelf() error {
 		return errors.New("Failed to get installer download link")
 	}
 
-	Log.Debug("Updating self from", url)
+	log.Updates.Debug("Updating self from", url)
 
 	ownExePath, err := os.Executable()
 	if err != nil {
@@ -84,15 +84,6 @@ func UpdateSelf() error {
 	}
 
 	ownExeDir := path.Dir(ownExePath)
-
-	res, err := http.Get(url)
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-	if res.StatusCode >= 300 {
-		return errors.New("Failed to download update: " + res.Status)
-	}
 
 	tmp, err := os.CreateTemp(ownExeDir, "PlexcordInstallerUpdate")
 	if err != nil {
@@ -106,7 +97,7 @@ func UpdateSelf() error {
 		return fmt.Errorf("Failed to chmod 755 %s: %w", tmp.Name(), err)
 	}
 
-	if _, err = io.Copy(tmp, res.Body); err != nil {
+	if err := download.fetch(url, tmp, 0); err != nil {
 		return err
 	}
 
@@ -114,6 +105,9 @@ func UpdateSelf() error {
 		return err
 	}
 
+	if err := download.beginApply(); err != nil {
+		return err
+	}
 	if err = os.Remove(ownExePath); err != nil {
 		if err = os.Rename(ownExePath, ownExePath+".old"); err != nil {
 			return fmt.Errorf("Failed to remove/rename own executable: %w", err)
@@ -127,20 +121,20 @@ func UpdateSelf() error {
 	return nil
 }
 
-func DeleteOldExecutable() {
+func deleteOldExecutable() {
 	ownExePath, err := os.Executable()
 	if err != nil {
 		return
 	}
 
-	for attempts := 0; attempts < 10; attempts += 1 {
+	for range 10 {
 		err = os.Remove(ownExePath + ".old")
 
 		if err == nil || errors.Is(err, os.ErrNotExist) {
 			break
 		}
 
-		Log.Warn("Failed to remove old executable. Retrying in 1 second.", err)
+		log.Updates.Warn("Failed to remove old executable. Retrying in 1 second.", err)
 		time.Sleep(1 * time.Second)
 	}
 }
@@ -156,7 +150,7 @@ func RelaunchSelf() error {
 		argv = []string{}
 	}
 
-	Log.Debug("Restarting self with exe", os.Args[0], "and args", argv)
+	log.Updates.Debug("Restarting installer", os.Args[0], "with args", argv)
 
 	proc, err := os.StartProcess(os.Args[0], argv, attr)
 	if err != nil {

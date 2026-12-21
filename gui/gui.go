@@ -7,17 +7,21 @@
  * Copyright (c) 2025 MutanPlex
  */
 
-package main
+package gui
 
 import (
 	"bytes"
 	_ "embed"
 	"errors"
-	g "github.com/AllenDang/giu"
-	"github.com/AllenDang/imgui-go"
 	"image"
 	"image/color"
 	"plexcordinstaller/buildinfo"
+	"plexcordinstaller/installer"
+	"plexcordinstaller/log"
+
+	g "github.com/AllenDang/giu"
+	"github.com/AllenDang/imgui-go"
+
 	// png decoder for icon
 	_ "image/png"
 	"os"
@@ -32,6 +36,8 @@ var (
 	radioIdx        int
 	customChoiceIdx int
 
+	githubError error
+
 	customDir              string
 	autoCompleteDir        string
 	autoCompleteFile       string
@@ -41,6 +47,7 @@ var (
 	didAutoComplete        bool
 
 	modalId      = 0
+	modalIsError bool
 	modalTitle   = "Oh No :("
 	modalMessage = "You should never see this"
 
@@ -51,42 +58,43 @@ var (
 	logo image.Image
 )
 
-//go:embed winres/icon.png
+//go:embed icon.png
 var iconBytes []byte
 
-func init() {
-	LogLevel = LevelDebug
+func ternary[T any](b bool, ifTrue, ifFalse T) T {
+	if b {
+		return ifTrue
+	}
+	return ifFalse
 }
 
-func main() {
-	InitGithubDownloader()
-	discords = FindDiscords()
-
-	customChoiceIdx = len(discords)
+func Run() {
+	githubDone := installer.InitGithubDownloader()
+	applyScan(scanInstalls())
+	radioIdx = 0
 
 	go func() {
-		<-GithubDoneChan
+		githubError = <-githubDone
 		g.Update()
 	}()
 
 	go func() {
-		<-SelfUpdateCheckDoneChan
+		<-installer.SelfUpdateCheckDoneChan
 		g.Update()
 	}()
 
 	win = g.NewMasterWindow("Plexcord Installer", 1200, 800, 0)
 	icon, _, err := image.Decode(bytes.NewReader(iconBytes))
 	if err != nil {
-		Log.Warn("Failed to load application icon", err)
-		Log.Debug(iconBytes, len(iconBytes))
+		log.App.Warn("Failed to load application icon", err)
 	} else {
 		win.SetIcon([]image.Image{icon})
 		logo = icon
 	}
-	
+
 	win.SetBgColor(Bg)
 	StyleTitleBar()
-	
+
 	win.Run(loop)
 }
 
@@ -104,47 +112,35 @@ func (w *CondWidget) Build() {
 	}
 }
 
-func getChosenInstall() *DiscordInstall {
-	var choice *DiscordInstall
+func getChosenInstall() *installer.DiscordInstall {
+	var choice *installer.DiscordInstall
 	if radioIdx == customChoiceIdx {
-		choice = ParseDiscord(customDir, "")
+		choice = installer.ParseCustomInstall(customDir)
 		if choice == nil {
 			g.OpenPopup("#invalid-custom-location")
 		}
 	} else {
-		choice = discords[radioIdx].(*DiscordInstall)
+		choice = discords[radioIdx].(*installer.DiscordInstall)
 	}
 	return choice
 }
 
-func InstallLatestBuilds() (err error) {
-	if IsDevInstall {
-		return
-	}
-
-	err = installLatestBuilds()
-	if err != nil {
-		ShowModal("Uh Oh!", "Failed to install the latest Plexcord builds from GitHub:\n"+err.Error())
-	}
-	return
-}
-
-func handlePatch() {
+func handlePatch(repair bool) {
 	choice := getChosenInstall()
 	if choice != nil {
-		choice.Patch()
+		patch(choice, repair)
 	}
 }
 
 func handleUnpatch() {
 	choice := getChosenInstall()
 	if choice != nil {
-		choice.Unpatch()
+		unpatch(choice)
 	}
 }
 
 func handleOpenAsar() {
-	if acceptedOpenAsar || getChosenInstall().IsOpenAsar() {
+	if choice := getChosenInstall(); acceptedOpenAsar || (choice != nil && choice.IsOpenAsar()) {
 		handleOpenAsarConfirmed()
 		return
 	}
@@ -154,63 +150,77 @@ func handleOpenAsar() {
 
 func handleOpenAsarConfirmed() {
 	choice := getChosenInstall()
-	if choice != nil {
-		if choice.IsOpenAsar() {
-			if err := choice.UninstallOpenAsar(); err != nil {
+	if choice == nil {
+		return
+	}
+	if choice.IsOpenAsar() {
+		runAction("Uninstalling OpenAsar", nil, choice.UninstallOpenAsar, func(err error) {
+			if err != nil {
 				handleErr(choice, err, "uninstall OpenAsar from")
 			} else {
-				g.OpenPopup("#openasar-unpatched")
-				g.Update()
+				afterChange(choice, "Successfully Uninstalled OpenAsar", "Start Discord again and it should be back to stock!")
 			}
-		} else {
-			if err := choice.InstallOpenAsar(); err != nil {
-				handleErr(choice, err, "install OpenAsar on")
-			} else {
-				g.OpenPopup("#openasar-patched")
-				g.Update()
-			}
-		}
+		})
+		return
 	}
+	download := installer.NewDownload()
+	runAction("Installing OpenAsar", download, func() error { return choice.InstallOpenAsar(download) }, func(err error) {
+		switch {
+		case isCancelled(err):
+		case err != nil:
+			handleErr(choice, err, "install OpenAsar on")
+		default:
+			afterChange(choice, "Successfully Installed OpenAsar", "Start Discord and verify OpenAsar installed successfully!")
+		}
+	})
 }
 
-func handleErr(di *DiscordInstall, err error, action string) {
+func handleErr(di *installer.DiscordInstall, err error, action string) {
 	if errors.Is(err, os.ErrPermission) {
 		switch runtime.GOOS {
 		case "windows":
 			err = errors.New("Permission denied. Make sure your Discord is fully closed (from the tray)!")
 		case "darwin":
 			// FIXME: This text is not selectable which is a bit mehhh
-			command := "sudo chown -R \"${USER}:wheel\" " + di.path
+			command := "sudo chown -R \"${USER}:wheel\" " + di.Path
 			err = errors.New("Permission denied. Please grant the installer Full Disk Access in the system settings (privacy & security page).\n\nIf that also doesn't work, try running the following command in your terminal:\n" + command)
 		default:
 			err = errors.New("Permission denied. Maybe try running me as Administrator/Root?")
 		}
 	}
 
-	ShowModal("Failed to "+action+" this Install", err.Error())
+	ShowError("Failed to "+action+" this Install", err.Error())
 }
 
-func HandleScuffedInstall() {
-	g.OpenPopup("#scuffed-install")
-}
-
-func (di *DiscordInstall) Patch() {
-	if CheckScuffedInstall() {
+func patch(di *installer.DiscordInstall, repair bool) {
+	if installer.CheckScuffedInstall() {
+		g.OpenPopup("#scuffed-install")
 		return
 	}
-	if err := di.patch(); err != nil {
-		handleErr(di, err, "patch")
-	} else {
-		g.OpenPopup("#patched")
-	}
+	download := installer.NewDownload()
+	stage := ternary(repair, "Repairing Plexcord on ", "Installing Plexcord on ") + di.DisplayName()
+	runAction(stage, download, func() error { return di.Patch(download, repair) }, func(err error) {
+		var downloadErr installer.DownloadError
+		switch {
+		case isCancelled(err):
+		case errors.As(err, &downloadErr):
+			ShowError("Uh Oh!", "Failed to install the latest Plexcord builds from GitHub:\n"+err.Error())
+		case err != nil:
+			handleErr(di, err, "patch")
+		default:
+			afterChange(di, "Successfully Patched", "Start Discord and verify Plexcord installed successfully by looking for its category in Discord Settings.")
+		}
+	})
 }
 
-func (di *DiscordInstall) Unpatch() {
-	if err := di.unpatch(); err != nil {
-		handleErr(di, err, "unpatch")
-	} else {
-		g.OpenPopup("#unpatched")
-	}
+func unpatch(di *installer.DiscordInstall) {
+	runAction("Removing Plexcord from "+di.DisplayName(), nil, di.Unpatch, func(err error) {
+		if err != nil {
+			handleErr(di, err, "unpatch")
+		} else {
+			afterChange(di, "Successfully Unpatched", "Start Discord again, it should be back to stock!")
+		}
+	})
 }
 
 func onCustomInputChanged() {
@@ -253,10 +263,7 @@ func onCustomInputChanged() {
 	didAutoComplete = false
 }
 
-// go can you give me []any?
-// to pass to giu RangeBuilder?
-// yeeeeees
-// actually returns []string like a boss
+// returns []string as []any for giu's RangeBuilder
 func makeAutoComplete() []any {
 	input := strings.ToLower(autoCompleteFile)
 
@@ -285,6 +292,10 @@ func Tooltip(label string) g.Widget {
 		)
 }
 
+func isDynamicModal(id string) bool {
+	return strings.HasPrefix(id, "#modal")
+}
+
 func InfoModal(id, title, description string) g.Widget {
 	return RawInfoModal(id, title, description, false)
 }
@@ -297,7 +308,7 @@ func RawInfoModal(id, title, description string, isOpenAsar bool) g.Widget {
 		SetColor(g.StyleColorPopupBg, Surface).
 		To(
 			g.PopupModal(id).
-				Flags(g.WindowFlagsNoTitleBar | Ternary(isDynamic, g.WindowFlagsAlwaysAutoResize, 0)).
+				Flags(g.WindowFlagsNoTitleBar | ternary(isDynamic, g.WindowFlagsAlwaysAutoResize, 0)).
 				Layout(
 					g.Align(g.AlignCenter).To(
 						g.Style().SetFontSize(24).To(
@@ -335,11 +346,15 @@ func RawInfoModal(id, title, description string, isOpenAsar bool) g.Widget {
 								)
 							},
 							func() g.Widget {
-								return g.Button("Ok").
+								ok := g.Button("Ok").
 									OnClick(func() {
 										g.CloseCurrentPopup()
 									}).
 									Size(100, 30)
+								if isDynamicModal(id) && modalIsError {
+									return g.Row(ok, diagnosticsButton(title, description))
+								}
+								return ok
 							},
 						},
 					),
@@ -374,18 +389,18 @@ func UpdateModal() g.Widget {
 								OnClick(func() {
 									if runtime.GOOS == "darwin" {
 										g.CloseCurrentPopup()
-										g.OpenURL(GetInstallerDownloadLink())
+										g.OpenURL(installer.GetInstallerDownloadLink())
 										return
 									}
 
-									err := UpdateSelf()
+									err := installer.UpdateSelf(installer.NewDownload())
 									g.CloseCurrentPopup()
 
 									if err != nil {
-										ShowModal("Failed to update self!", err.Error())
+										ShowError("Failed to update self!", err.Error())
 									} else {
-										if err = RelaunchSelf(); err != nil {
-											ShowModal("Failed to restart self! Please do it manually.", err.Error())
+										if err = installer.RelaunchSelf(); err != nil {
+											ShowError("Failed to restart self! Please do it manually.", err.Error())
 										}
 									}
 								}).
@@ -402,6 +417,16 @@ func UpdateModal() g.Widget {
 }
 
 func ShowModal(title, desc string) {
+	showModal(title, desc, false)
+}
+
+// ShowError is ShowModal with a Copy diagnostics button
+func ShowError(title, desc string) {
+	showModal(title, desc, true)
+}
+
+func showModal(title, desc string, isError bool) {
+	modalIsError, diagnosticsCopied = isError, false
 	modalTitle = title
 	modalMessage = desc
 	modalId++
@@ -413,59 +438,59 @@ func renderInstaller() g.Widget {
 	wi, _ := win.GetSize()
 	w := float32(wi) - 96
 
-	var currentDiscord *DiscordInstall
+	var currentDiscord *installer.DiscordInstall
 	if radioIdx != customChoiceIdx {
-		currentDiscord = discords[radioIdx].(*DiscordInstall)
+		currentDiscord = discords[radioIdx].(*installer.DiscordInstall)
 	}
 	var isOpenAsar = currentDiscord != nil && currentDiscord.IsOpenAsar()
 
-	if CanUpdateSelf() && !showedUpdatePrompt {
+	if installer.CanUpdateSelf() && !showedUpdatePrompt {
 		showedUpdatePrompt = true
 		g.OpenPopup("#update-prompt")
 	}
 
 	narrow := w < 760
-	bw := Ternary(narrow, (w-10)/2, (w-30)/4)
+	bw := ternary(narrow, (w-10)/2, (w-30)/4)
 
+	busy := busyStage != ""
+	// a custom location is unknown until it is parsed, so it keeps the plain Install button
+	isPatched := currentDiscord != nil && currentDiscord.IsPatched
+	upToDate := installer.IsDevInstall || installer.InstalledHash == installer.LatestHash
+	installLabel, installTip := "Install", "Patch the selected Discord Install"
+	if isPatched {
+		installLabel, installTip = ternary(upToDate, "Up to date", "Update"), "Download the latest Plexcord and update this install"
+	}
 	btnInstall := g.Style().
 		SetColor(g.StyleColorButton, Accent).
 		SetColor(g.StyleColorButtonHovered, AccentHover).
 		SetColor(g.StyleColorButtonActive, AccentActive).
-		SetDisabled(GithubError != nil).
+		SetDisabled(busy || githubError != nil || installer.FilesDirErr != nil || (isPatched && upToDate)).
 		To(
-			g.Button("Install").
-				OnClick(handlePatch).
+			g.Button(installLabel+"##install").
+				OnClick(func() { handlePatch(false) }).
 				Size(bw, 46),
-			Tooltip("Patch the selected Discord Install"),
+			Tooltip(installTip),
 		)
 	btnRepair := g.Style().
-		SetDisabled(GithubError != nil).
+		SetDisabled(busy || githubError != nil || installer.FilesDirErr != nil).
 		To(
 			g.Button("Reinstall / Repair").
-				OnClick(func() {
-					if IsDevInstall {
-						handlePatch()
-					} else {
-						err := InstallLatestBuilds()
-						if err == nil {
-							handlePatch()
-						}
-					}
-				}).
+				OnClick(func() { handlePatch(true) }).
 				Size(bw, 46),
 			Tooltip("Reinstall & Update Plexcord"),
 		)
 	btnUninstall := g.Style().
 		SetColor(g.StyleColorButtonHovered, DiscordRed).
 		SetColor(g.StyleColorButtonActive, RedActive).
+		SetDisabled(busy || (currentDiscord != nil && !isPatched)).
 		To(
 			g.Button("Uninstall").
 				OnClick(handleUnpatch).
 				Size(bw, 46),
 			Tooltip("Unpatch the selected Discord Install"),
 		)
-	btnOpenAsar := g.Style().To(
-		g.Button(Ternary(isOpenAsar, "Uninstall OpenAsar", Ternary(currentDiscord != nil, "Install OpenAsar", "(Un-)Install OpenAsar"))).
+	btnOpenAsar := g.Style().SetDisabled(busy).To(
+		g.Button(ternary(isOpenAsar, "Uninstall OpenAsar", ternary(currentDiscord != nil, "Install OpenAsar", "(Un-)Install OpenAsar"))).
 			OnClick(handleOpenAsar).
 			Size(bw, 46),
 		Tooltip("Manage OpenAsar"),
@@ -495,9 +520,17 @@ func renderInstaller() g.Widget {
 
 		g.Dummy(0, 12),
 
-		g.Style().SetFontSize(24).To(
-			g.Label("Select a Discord install"),
+		g.Row(
+			g.Style().SetFontSize(24).To(
+				g.Label("Select a Discord install"),
+			),
+			g.Style().SetStyle(g.StyleVarFramePadding, 12, 6).SetDisabled(busy).To(
+				g.Button("Refresh").OnClick(refreshInstalls),
+				Tooltip("Scan for Discord installs again"),
+			),
 		),
+
+		renderFullDiskAccess(),
 
 		&CondWidget{len(discords) == 0, func() g.Widget {
 			s := "No Discord installs found. You first need to install Discord."
@@ -509,32 +542,46 @@ func renderInstaller() g.Widget {
 
 		g.Style().SetFontSize(18).To(
 			g.RangeBuilder("Discords", discords, func(i int, v any) g.Widget {
-				d := v.(*DiscordInstall)
+				d := v.(*installer.DiscordInstall)
 				//goland:noinspection GoDeprecation
-				radio := g.RadioButton(strings.Title(d.branch), radioIdx == i).
+				radio := g.RadioButton(strings.Title(d.Branch), radioIdx == i).
 					OnChange(makeRadioOnChange(i))
-				if !d.isPatched {
-					return radio
-				}
-				return g.Row(
-					radio,
-					g.Style().SetColor(g.StyleColorText, AccentText).To(
+				row := g.Layout{radio, installMenu(d)}
+				if issue := installIssues[d.Path]; issue != "" {
+					row = append(row, g.Style().SetColor(g.StyleColorText, Warning).To(
+						g.Label("Needs repair"),
+						Tooltip(issue),
+					))
+				} else if d.IsPatched {
+					row = append(row, g.Style().SetColor(g.StyleColorText, AccentText).To(
 						g.Label("Plexcord installed"),
-					),
-				)
+					))
+				}
+				if installRunning[d.Path] {
+					row = append(row, g.Style().SetColor(g.StyleColorText, Muted).To(
+						g.Label("Running"),
+					))
+				}
+				return g.Row(row...)
 			}),
 
 			g.RadioButton("Custom Install Location", radioIdx == customChoiceIdx).
 				OnChange(makeRadioOnChange(customChoiceIdx)),
 		),
 
+		&CondWidget{currentDiscord != nil && installIssues[currentDiscord.Path] != "", func() g.Widget {
+			return g.Style().SetFontSize(17).SetColor(g.StyleColorText, Warning).To(
+				g.Label(installIssues[currentDiscord.Path]).Wrapped(true),
+			)
+		}, nil},
+
 		g.Dummy(0, 5),
-		g.Style().
+		g.Row(g.Style().
 			SetStyle(g.StyleVarFramePadding, 16, 16).
 			SetFontSize(18).
 			To(
 				g.InputText(&customDir).Hint("The custom location").
-					Size(w).
+					Size(w-150).
 					Flags(g.InputTextFlagsCallbackCompletion).
 					OnChange(onCustomInputChanged).
 					// this library has its own autocomplete but it's broken
@@ -570,6 +617,11 @@ func renderInstaller() g.Widget {
 						},
 					),
 			),
+			g.Style().SetStyle(g.StyleVarFramePadding, 16, 16).SetFontSize(18).SetDisabled(busy).To(
+				g.Button("Browse...").Size(140, 0).OnClick(browseLocation),
+				Tooltip("Pick the Discord install folder"),
+			),
+		),
 		g.RangeBuilder("AutoComplete", candidates, func(i int, v any) g.Widget {
 			dir := v.(string)
 			return g.Label(dir)
@@ -578,13 +630,12 @@ func renderInstaller() g.Widget {
 		g.Dummy(0, 20),
 
 		g.Style().SetFontSize(19).To(
-			Ternary(narrow, g.Layout{g.Row(btnInstall, btnRepair), g.Row(btnUninstall, btnOpenAsar)},
+			ternary(narrow, g.Layout{g.Row(btnInstall, btnRepair), g.Row(btnUninstall, btnOpenAsar)},
 				g.Layout{g.Row(btnInstall, btnRepair, btnUninstall, btnOpenAsar)}),
 		),
 
-		InfoModal("#patched", "Successfully Patched", "If Discord is still open, fully close it first.\n"+
-			"Then, start it and verify Plexcord installed successfully by looking for its category in Discord Settings"),
-		InfoModal("#unpatched", "Successfully Unpatched", "If Discord is still open, fully close it first. Then start it again, it should be back to stock!"),
+		renderBusy(),
+
 		InfoModal("#scuffed-install", "Hold On!", "You have a broken Discord Install.\n"+
 			"Sometimes Discord decides to install to the wrong location for some reason!\n"+
 			"You need to fix this before patching, otherwise Plexcord will likely not work.\n\n"+
@@ -596,12 +647,12 @@ func renderInstaller() g.Widget {
 			"You're installing OpenAsar at your own risk. If you run into issues with OpenAsar,\n"+
 			"no support will be provided, join the OpenAsar Server instead!\n\n"+
 			"To install OpenAsar, press Accept and click 'Install OpenAsar' again.", true),
-		InfoModal("#openasar-patched", "Successfully Installed OpenAsar", "If Discord is still open, fully close it first. Then start it again and verify OpenAsar installed successfully!"),
-		InfoModal("#openasar-unpatched", "Successfully Uninstalled OpenAsar", "If Discord is still open, fully close it first. Then start it again and it should be back to stock!"),
 		InfoModal("#invalid-custom-location", "Invalid Location", "The specified location is not a valid Discord install.\nMake sure you select the base folder.\n\nHint: Discord snap is not supported. use flatpak or .deb"),
-		InfoModal("#modal"+strconv.Itoa(modalId), modalTitle, modalMessage),
+		g.Custom(func() { InfoModal("#modal"+strconv.Itoa(modalId), modalTitle, modalMessage).Build() }),
 
 		UpdateModal(),
+		g.Custom(func() { LogsModal().Build() }),
+		g.Custom(func() { RelaunchModal().Build() }),
 	}
 
 	return layout
@@ -628,7 +679,7 @@ func renderCard(bg color.Color, title, body string, footer ...g.Widget) g.Widget
 		To(
 			g.Child().
 				Size(g.Auto, h).
-				Flags(g.WindowFlagsAlwaysUseWindowPadding|g.WindowFlagsNoScrollbar|g.WindowFlagsNoScrollWithMouse).
+				Flags(g.WindowFlagsAlwaysUseWindowPadding | g.WindowFlagsNoScrollbar | g.WindowFlagsNoScrollWithMouse).
 				Layout(append(g.Layout{
 					g.Style().SetFontSize(20).To(g.Label(title)),
 					g.Style().SetColor(g.StyleColorText, Muted).To(g.Label(body).Wrapped(true)),
@@ -639,6 +690,8 @@ func renderCard(bg color.Color, title, body string, footer ...g.Widget) g.Widget
 func loop() {
 	g.PushWindowPadding(48, 40)
 	g.PushStyleColor(g.StyleColorWindowBg, Bg)
+
+	asarPath := installer.AsarPath()
 
 	g.SingleWindow().
 		RegisterKeyboardShortcuts(
@@ -654,6 +707,7 @@ func loop() {
 			}},
 		).
 		Layout(
+			g.Custom(runUIQueue),
 			g.Style().
 				SetStyleFloat(g.StyleVarFrameRounding, 6).
 				SetStyleFloat(g.StyleVarChildRounding, 8).
@@ -693,12 +747,31 @@ func loop() {
 						),
 					),
 
-					&CondWidget{GithubError != nil, func() g.Widget {
+					&CondWidget{githubError != nil, func() g.Widget {
 						return g.Style().SetFontSize(17).To(
 							renderCard(DiscordRed, "Couldn't reach GitHub",
 								"Installing is turned off until the installer can check for the latest Plexcord version. "+
-									"Check your internet connection and restart the installer.\n"+GithubError.Error(),
+									"Check your internet connection and try again.\n"+githubError.Error(),
+								g.Style().SetStyle(g.StyleVarFramePadding, 12, 6).To(
+									g.Row(
+										g.Style().SetDisabled(retryingGithub).To(
+											g.Button(ternary(retryingGithub, "Retrying...", "Retry")).OnClick(retryGithub),
+										),
+										diagnosticsButton("Couldn't reach GitHub", githubError.Error()),
+									),
 								),
+							),
+						)
+					}, nil},
+
+					&CondWidget{installer.FilesDirErr != nil, func() g.Widget {
+						return g.Style().SetFontSize(17).To(
+							renderCard(DiscordRed, "Couldn't create the Plexcord data folder",
+								"Installing is turned off. Resolve this error, then restart the installer.\n"+installer.FilesDirErr.Error(),
+								g.Style().SetStyle(g.StyleVarFramePadding, 12, 6).To(
+									diagnosticsButton("Couldn't create the Plexcord data folder", installer.FilesDirErr.Error()),
+								),
+							),
 						)
 					}, nil},
 
@@ -707,30 +780,38 @@ func loop() {
 					// technical details last, for people who want to check them
 					g.Dummy(0, 16),
 					g.Style().SetFontSize(16).SetColor(g.StyleColorText, Muted).To(
-						g.Label(Ternary(IsDevInstall, "Dev install: ", "Plexcord is downloaded from its GitHub releases to ")+PlexcordDirectory).Wrapped(true),
+						g.Label(ternary(installer.IsDevInstall, "Dev install: ", "Plexcord is downloaded from its GitHub releases to ")+asarPath).Wrapped(true),
 						g.Row(
 							g.Style().
 								SetColor(g.StyleColorText, Ink).
 								SetStyle(g.StyleVarFramePadding, 10, 4).
 								To(
 									g.Button("Open folder").OnClick(func() {
-										g.OpenURL("file://" + path.Dir(PlexcordDirectory))
+										g.OpenURL("file://" + path.Dir(asarPath))
 									}),
+									diagnosticsButton("", ""),
+									g.Button("View logs").OnClick(openLogs),
+									g.Button("Support").OnClick(func() { g.OpenURL(supportURL) }),
 								),
-							&CondWidget{!IsDevInstall, func() g.Widget {
+							&CondWidget{!installer.IsDevInstall, func() g.Widget {
 								return g.Label("Set PLEXCORD_USER_DATA_DIR to change it.")
 							}, nil},
 						),
 						g.Row(
-							g.Label("Installer "+buildinfo.InstallerTag+" ("+buildinfo.InstallerGitHash+")"),
-							&CondWidget{IsSelfOutdated, func() g.Widget {
+							g.Label("Installer "+buildinfo.InstallerTag),
+							commitLink(installerRepo, buildinfo.InstallerGitHash),
+							&CondWidget{installer.IsSelfOutdated, func() g.Widget {
 								return g.Style().SetColor(g.StyleColorText, DiscordRed).To(
 									g.Label("·  update available"),
 								)
 							}, nil},
-							g.Label("·  Installed "+InstalledHash),
-							&CondWidget{GithubError == nil, func() g.Widget {
-								return g.Label(Ternary(IsDevInstall, "·  Dev mode, not updating", "·  Latest "+LatestHash))
+							g.Label("·  Installed"),
+							commitLink(plexcordRepo, installer.InstalledHash),
+							&CondWidget{githubError == nil && installer.IsDevInstall, func() g.Widget {
+								return g.Label("·  Dev mode, not updating")
+							}, nil},
+							&CondWidget{githubError == nil && !installer.IsDevInstall, func() g.Widget {
+								return g.Row(g.Label("·  Latest"), commitLink(plexcordRepo, installer.LatestHash))
 							}, nil},
 						),
 					),

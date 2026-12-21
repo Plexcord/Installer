@@ -1,5 +1,5 @@
 //go:build !cli && !windows
 
-package main
+package gui
 
 func StyleTitleBar() {}

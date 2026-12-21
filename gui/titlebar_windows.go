@@ -1,6 +1,6 @@
 //go:build !cli
 
-package main
+package gui
 
 import (
 	"image/color"

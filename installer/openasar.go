@@ -5,21 +5,20 @@
  * Copyright (c) 2025 MutanPlex
  */
 
-package main
+package installer
 
 import (
 	"bytes"
 	"errors"
 	"io"
-	"net/http"
 	"os"
 	path "path/filepath"
-	"strconv"
+	"plexcordinstaller/log"
 )
 
-const OpenAsarDownloadLink = "https://github.com/GooseMod/OpenAsar/releases/download/nightly/app.asar"
+const openAsarDownloadLink = "https://github.com/GooseMod/OpenAsar/releases/download/nightly/app.asar"
 
-func FindAsarFile(dir string) (*os.File, error) {
+func findAsarFile(dir string) (*os.File, error) {
 	for _, file := range []string{"_app.asar", "app.asar"} {
 		f, err := os.Open(path.Join(dir, file))
 		if err != nil {
@@ -40,20 +39,20 @@ func (di *DiscordInstall) IsOpenAsar() (retBool bool) {
 	}
 
 	defer func() {
-		Log.Debug("Checking if", di.path, "is using OpenAsar:", retBool)
+		log.Scan.Debug("Checking if", di.Path, "is using OpenAsar:", retBool)
 		di.isOpenAsar = &retBool
 	}()
 
-	asarFile, err := FindAsarFile(path.Join(di.appPath, ".."))
+	asarFile, err := findAsarFile(di.resourcesPath)
 	if err != nil {
-		Log.Error(err.Error())
+		log.Scan.Error(err.Error())
 		return false
 	}
 
 	b, err := io.ReadAll(asarFile)
 	_ = asarFile.Close()
 	if err != nil {
-		Log.Error(err.Error())
+		log.Scan.Error(err.Error())
 		return false
 	}
 
@@ -64,52 +63,63 @@ func (di *DiscordInstall) IsOpenAsar() (retBool bool) {
 	return false
 }
 
-func (di *DiscordInstall) InstallOpenAsar() error {
-	PreparePatch(di)
+func (di *DiscordInstall) InstallOpenAsar(download *Download) error {
+	tmp, err := os.CreateTemp(di.resourcesPath, ".openasar-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	log.Updates.Info("Downloading OpenAsar")
+	if err := download.fetch(openAsarDownloadLink, tmp, 0); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), 0644); err != nil {
+		return err
+	}
+	if err := download.beginApply(); err != nil {
+		return err
+	}
+	preparePatch(di)
+	return di.withQuarantinePreserved(func() error {
+		return di.replaceWithOpenAsar(tmp.Name())
+	})
+}
 
-	dir := path.Join(di.appPath, "..")
-	asarFile, err := FindAsarFile(dir)
+func (di *DiscordInstall) replaceWithOpenAsar(source string) error {
+	asarFile, err := findAsarFile(di.resourcesPath)
 	if err != nil {
 		return err
 	}
 	_ = asarFile.Close()
 
-	if err = os.Rename(asarFile.Name(), path.Join(dir, "app.asar.backup")); err != nil {
+	backup := path.Join(di.resourcesPath, "app.asar.backup")
+	if err := os.Rename(asarFile.Name(), backup); err != nil {
 		return err
 	}
-
-	res, err := http.Get(OpenAsarDownloadLink)
-	if err != nil {
-		return err
-	} else if res.StatusCode >= 300 {
-		return errors.New("Failed to fetch OpenAsar - " + strconv.Itoa(res.StatusCode) + ": " + res.Status)
+	if err := os.Rename(source, asarFile.Name()); err != nil {
+		return errors.Join(err, os.Rename(backup, asarFile.Name()))
 	}
 
-	outFile, err := os.Create(asarFile.Name())
-	if err != nil {
-		return err
-	}
-
-	if _, err = io.Copy(outFile, res.Body); err != nil {
-		return err
-	}
-
-	di.isOpenAsar = Ptr(true)
+	di.isOpenAsar = new(true)
 	return nil
 }
 
 func (di *DiscordInstall) UninstallOpenAsar() error {
-	PreparePatch(di)
+	preparePatch(di)
 
-	dir := path.Join(di.appPath, "..")
+	dir := di.resourcesPath
 	// .original is our old name
 	// OpenAsar's updater uses .backup, so we now also use that - .original is deprecated
 	for _, file := range []string{path.Join(dir, "app.asar.backup"), path.Join(dir, "app.asar.original")} {
-		if !ExistsFile(file) {
+		if !existsFile(file) {
 			continue
 		}
 
-		asarFile, err := FindAsarFile(dir)
+		asarFile, err := findAsarFile(dir)
 		if err != nil {
 			return err
 		}
@@ -119,7 +129,7 @@ func (di *DiscordInstall) UninstallOpenAsar() error {
 			return err
 		}
 
-		di.isOpenAsar = Ptr(false)
+		di.isOpenAsar = new(false)
 		return nil
 	}
 
